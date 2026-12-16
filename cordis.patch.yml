@@ -1,0 +1,4 @@
+# Host row: serves GET /activity and publishes the discovery file.
+- insert:
+    - id: dsh-activity-api
+      name: '@local/dsh-activity-api'

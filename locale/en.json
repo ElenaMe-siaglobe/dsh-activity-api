@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness activity API",
+    "description": "Answers GET /activity on the Web GUI origin: whether a model turn is running right now, how many sessions work, when the last turn closed, and which sessions are live. Local programs — a desktop lamp, a tray widget, an external script — poll that JSON instead of guessing from the window. The Web GUI port changes per launch, so the plugin also writes %LOCALAPPDATA%\\dsh-activity\\endpoint.json with the exact URL."
+  }
+}

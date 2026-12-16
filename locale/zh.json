@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness 活动 API",
+    "description": "在 Web 界面地址上提供 GET /activity：当前是否正在执行模型回合、有多少会话在工作、上一次回合何时结束以及哪些会话在线。本地程序——任务栏上方指示灯、托盘小部件、外部脚本——读取这段 JSON，而不用从窗口猜测。Web 界面端口每次启动都会变化，因此插件还会写入 %LOCALAPPDATA%\\dsh-activity\\endpoint.json 作为确切地址的提示。"
+  }
+}
