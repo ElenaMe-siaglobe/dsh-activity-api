@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-activity-api",
-  "version": "1.0.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
-  "description": "HTTP-эндпоинт активности DeepSeek Harness: занят ли ИИ, какие сессии работают, когда закончил",
+  "description": "HTTP-эндпоинт активности DeepSeek Harness: занят ли ИИ, какие сессии работают, активный провайдер и модель",
   "license": "MIT",
   "author": "Elena Me",
   "homepage": "https://github.com/ElenaMe-siaglobe/dsh-activity-api#readme",

@@ -5,11 +5,15 @@
  * a desktop lamp, a tray widget, a script in another application — can ask
  * «is the model still writing?» without reading DSH internals.
  *
- * Two sources agree on the answer: the live session log is reconciled on every
- * request (an open turn means the model is working), and the Harness events
- * `agent/status`, `agent/disposed`, `api-session/*` refine the exact moment a
- * turn closes. The reconcile also covers a plugin mounted in the middle of a
- * turn, when no start event was ever seen.
+ * The live Agent registry says whether a turn driver exists. Its `running`
+ * status spans the whole driver, including the time it is parked waiting for a
+ * human approval or answer. That is not model work: a forgotten approval can
+ * otherwise leave a session "running" all night. We therefore require a live
+ * running Agent AND no pending approval/question for that Session. Pending
+ * approvals are tracked from `approval/asked` until `approval/decided`, seeded
+ * from the committed Session log on attach. Pending questions come from the
+ * Harness `userQuestions` projection. Harness events refine the exact moment a
+ * turn closes; reconcile also covers a plugin mounted mid-turn.
  *
  * The plugin also writes a discovery file (`%LOCALAPPDATA%\dsh-activity\endpoint.json`)
  * because the Web GUI port is assigned per launch; a reader that has no idea of
@@ -47,6 +51,40 @@ function normalizeStatus(status) {
 }
 
 /**
+ * Read the provider and model selected by a live session.
+ * A running session carries its latest request context; the fallback is the
+ * last request header for a turn that has not started a model call yet.
+ * @param session - live DSH session.
+ * @returns `{ provider, model }` or null while the session has no selection.
+ */
+function channelOf(session) {
+  try {
+    const context = session?.requestContext?.()
+    if (context && (context.provider || context.model)) {
+      return {
+        provider: typeof context.provider === 'string' ? context.provider : '',
+        model: typeof context.model === 'string' ? context.model : '',
+      }
+    }
+  } catch {
+    // A session without context contributes no claim.
+  }
+  try {
+    const header = session?.requestHeader?.()
+    const config = header?.config
+    if (config && (config.provider || config.model)) {
+      return {
+        provider: typeof config.provider === 'string' ? config.provider : '',
+        model: typeof config.model === 'string' ? config.model : '',
+      }
+    }
+  } catch {
+    // Fall back to the default model below.
+  }
+  return null
+}
+
+/**
  * Mount the endpoint and the activity tracker.
  * @param ctx - Host cordis context.
  */
@@ -59,6 +97,10 @@ export function apply(ctx) {
   let lastChangeAt = Date.now()
   /** Plugin mount time. */
   const startedAt = Date.now()
+  /** Pending human approvals by session id: decided pairs remove one id. */
+  const waitingApprovals = new Map()
+  /** Sessions whose committed log was already scanned for an already-open approval. */
+  const approvalScanned = new Set()
 
   /** The Web GUI origin, when the carrier already listens. */
   const originOf = () => {
@@ -96,6 +138,8 @@ export function apply(ctx) {
 
   /** Drop one session from the tracker. */
   const forget = id => {
+    waitingApprovals.delete(id)
+    approvalScanned.delete(id)
     const previous = sessions.get(id)
     if (!previous) return
     if (previous.status === 'running') lastBusyAt = Date.now()
@@ -104,47 +148,96 @@ export function apply(ctx) {
   }
 
   /**
-   * Read the live turn boundary of every session. `openTurnStartSeq` is set
-   * while a turn started and has not ended, which is exactly «the model is
-   * writing», so this also seeds the state of a turn already in flight.
+   * Seed pending approvals from committed events once, so a plugin reload in
+   * the middle of an already-open approval sees it too. The audit pair is
+   * enclosed by a turn, hence turn/end is also a safe reset for crash tails.
+   */
+  const scanApprovals = session => {
+    const id = session?.id
+    if (typeof id !== 'string' || id === '' || approvalScanned.has(id)) return
+    approvalScanned.add(id)
+    const pending = new Set()
+    try {
+      for (const event of session.snapshotEvents()) {
+        if (event?.type === 'approval/asked') {
+          if (typeof event.data?.id === 'string') pending.add(event.data.id)
+        } else if (event?.type === 'approval/decided') {
+          pending.delete(event.data?.id)
+        } else if (event?.type === 'turn/end') {
+          pending.clear()
+        }
+      }
+    } catch {
+      // An unreadable historical log is not proof of a pending approval.
+    }
+    waitingApprovals.set(id, pending)
+  }
+
+  /** Whether a Session is parked on a human decision rather than executing work. */
+  const waitingForUser = session => {
+    const id = session?.id
+    if ((waitingApprovals.get(id)?.size ?? 0) > 0) return true
+    try {
+      const active = session?.getState?.('userQuestions')?.value?.questions?.active
+      return Array.isArray(active) && active.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Reconcile every attached Session with the live Agent registry. The Harness
+   * session list uses `agents.get(id)?.status === 'running'`, but that coarse
+   * driver status stays running while awaiting a human decision. Subtract
+   * those waits: only an executing, unblocked Agent proves current work.
+   * Persisted `turnBoundaryOf()` alone is not liveness either.
    */
   const reconcile = () => {
     let list
     try {
       list = ctx.sessions.list()
     } catch {
-      return
+      return []
     }
     const live = new Set()
     for (const session of list) {
       const id = session?.id
       if (typeof id !== 'string' || id === '') continue
       live.add(id)
+      scanApprovals(session)
       let running = false
       try {
-        const boundary = ctx.agents.turnBoundaryOf(session)
-        running = boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+        running = ctx.agents.get(id)?.status === 'running' && !waitingForUser(session)
       } catch {
-        // A session without a readable boundary contributes no claim.
-        continue
+        // Without a readable live Agent the session makes no busy claim.
       }
       note(id, running ? 'running' : 'idle', session.header?.cwd)
     }
     for (const id of [...sessions.keys()]) {
       if (!live.has(id)) forget(id)
     }
+    return list
   }
 
   /** Current answer body. */
   const snapshot = () => {
-    reconcile()
+    const live = reconcile()
     const now = Date.now()
     const list = [...sessions.values()]
     const running = list.filter(session => session.status === 'running')
     const busy = running.length > 0
+    const candidates = [
+      ...live.filter(session => sessions.get(session?.id)?.status === 'running').reverse(),
+      ...live.slice().reverse(),
+    ]
+    let channel = null
+    for (const session of candidates) {
+      channel = channelOf(session)
+      if (channel) break
+    }
     return {
       ok: true,
-      api: 1,
+      api: 2,
       /** A turn is in flight somewhere in this Harness. */
       busy,
       /** `working` while a turn runs, `done` just after it, `idle` otherwise. */
@@ -160,6 +253,9 @@ export function apply(ctx) {
       startedAt,
       updatedAt: now,
       origin: originOf() ?? null,
+      /** Current (or last known) model channel: provider and model ids. */
+      provider: channel?.provider || null,
+      model: channel?.model || null,
       sessions: list.map(session => ({
         id: session.id,
         status: session.status,
@@ -204,8 +300,32 @@ export function apply(ctx) {
       ctx.on('api-session/removed', sessionId => { forget(sessionId) }, { global: true }),
       // A closed turn is the exact «finished» moment; the reconcile agrees.
       ctx.on('session/event', (session, event) => {
-        if (event?.type === 'turn/end') note(session?.id, 'idle')
-        else if (event?.type === 'turn/start') note(session?.id, 'running')
+        const id = session?.id
+        if (event?.type === 'approval/asked') {
+          if (typeof id === 'string') {
+            if (!waitingApprovals.has(id)) waitingApprovals.set(id, new Set())
+            if (typeof event.data?.id === 'string') waitingApprovals.get(id).add(event.data.id)
+            approvalScanned.add(id)
+          }
+          note(id, 'idle')
+        } else if (event?.type === 'approval/decided') {
+          waitingApprovals.get(id)?.delete(event.data?.id)
+          const active = ctx.agents.get(id)?.status === 'running' && !waitingForUser(session)
+          note(id, active ? 'running' : 'idle')
+        } else if (event?.type === 'turn/end') {
+          if (typeof id === 'string') {
+            waitingApprovals.delete(id)
+            approvalScanned.add(id)
+          }
+          note(id, 'idle')
+        } else if (event?.type === 'turn/start') {
+          if (typeof id === 'string') {
+            waitingApprovals.delete(id)
+            approvalScanned.add(id)
+          }
+          const active = ctx.agents.get(id)?.status === 'running'
+          note(id, active ? 'running' : 'idle')
+        }
       }, { global: true }),
     ]
 
